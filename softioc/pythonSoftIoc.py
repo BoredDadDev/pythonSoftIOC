@@ -25,7 +25,7 @@ class RecordWrapper(object):
         DeviceKeywords = [
             'on_update', 'on_update_name', 'validate', 'always_update',
             'initial_value', '_wf_nelm', '_wf_dtype', 'blocking',
-            'autosave'
+            'autosave', 'convert'
         ]
         device_kargs = {}
         for keyword in DeviceKeywords:
@@ -71,7 +71,7 @@ class RecordWrapper(object):
 
     def __setattr__(self, field, value):
         if self.__builder is None:
-            raise AttributeError('builder has been written')
+            return setattr(self.__device, field, value)
         else:
             return setattr(self.__builder, field, value)
 

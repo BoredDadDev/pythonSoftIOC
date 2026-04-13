@@ -155,8 +155,13 @@ class ProcessDeviceSupportIn(ProcessDeviceSupportCore):
         self._value = (self._value[0], severity, alarm, timestamp)
         self.trigger()
 
-    def get(self):
-        '''Returns the last written value.'''
+    def get(self, raw=False):
+        '''Returns the last written value.
+
+        The *raw* parameter is accepted for API consistency with ai/ao
+        records that have convert=True.  For all other record types it
+        has no effect.
+        '''
         return self._epics_to_value(self._value[0])
 
 
@@ -295,7 +300,14 @@ class ProcessDeviceSupportOut(ProcessDeviceSupportCore):
 
             db_put_field_process(_record.NAME, dbf_code, data, length, process)
 
-    def get(self):
+    def get(self, raw=False):
+        '''Returns the current engineering value.
+
+        The *raw* parameter is accepted for API consistency with ao
+        records that have convert=True.  For those, raw=True returns the
+        integer RVAL after C converts VAL→RVAL via LINR/ESLO/EOFF.
+        For all other record types raw has no effect.
+        '''
         return self._epics_to_value(self._value[0])
 
 
@@ -373,8 +385,12 @@ dset_process_linconv = (
      ('special_linconv', CFUNCTYPE(c_int, c_void_p, c_int))],
     [0, 0])
 
-# For ai and ao there's no point in supporting RVAL <-> VAL conversion, so
-# for these we support no conversion directly.
+# By default ai and ao skip RVAL <-> VAL conversion (NO_CONVERT) because
+# Python typically provides values in engineering units.  When convert=True
+# is passed to the builder (or set on the record attribute afterwards), the
+# full EPICS conversion chain is enabled:
+#   ai: RVAL -> ROFF -> ASLO/AOFF -> LINR/ESLO/EOFF -> SMOO -> VAL
+#   ao: VAL -> OROC -> LINR/ESLO/EOFF -> ASLO/AOFF -> ROFF -> RVAL
 
 class ai(ProcessDeviceSupportIn):
     _record_type_ = 'ai'
@@ -385,11 +401,122 @@ class ai(ProcessDeviceSupportIn):
     _ctype_ = c_double
     _dbf_type_ = fields.DBF_DOUBLE
 
+    def __init__(self, name, **kargs):
+        self._convert = kargs.pop('convert', False)
+        super().__init__(name, **kargs)
+
+    @property
+    def convert(self):
+        return self._convert
+
+    @convert.setter
+    def convert(self, value):
+        self._convert = bool(value)
+
+    def get(self, raw=False):
+        '''Returns the current value.
+
+        When convert=False (the default), returns the engineering value
+        last passed to set() — identical to the base class behaviour.
+
+        When convert=True:
+          raw=False (default) — returns the EPICS-converted engineering
+            value from VAL, i.e. what a CA/PVA client would read after
+            the LINR/ESLO/EOFF/SMOO chain runs.  Before iocInit the
+            stored value is returned instead.
+          raw=True — returns the raw integer RVAL that was last passed
+            to set().  This is the value Python control code provides
+            (e.g. ADC counts), before any EPICS conversion.
+        '''
+        if not self._convert or raw:
+            return self._epics_to_value(self._value[0])
+        try:
+            return self._record.VAL
+        except AttributeError:
+            # Before iocInit: conversion hasn't run yet.
+            return self._epics_to_value(self._value[0])
+
+    def egu_to_raw(self, egu_val, ignore_operator_offset=False):
+        '''Invert the EPICS conversion chain to find the RVAL for a
+        desired engineering-unit VAL.
+
+        Only meaningful when ``convert=True`` and ``LINR="SLOPE"`` or
+        ``LINR="LINEAR"``.  Call :meth:`set` with the returned value so
+        that EPICS applies the conversion and the record publishes the
+        requested engineering value.
+
+        The forward chain applied by EPICS for LINR="SLOPE" is::
+
+            VAL = ((RVAL + ROFF) * ASLO + AOFF) * ESLO + EOFF
+
+        This method computes the inverse::
+
+            RVAL = ((egu_val - EOFF) / ESLO - AOFF) / ASLO - ROFF
+
+        Args:
+            egu_val: Desired VAL in engineering units.
+            ignore_operator_offset: When ``False`` (default), all offsets
+                (EOFF, AOFF, ROFF) are included in the inversion so that
+                ``set(egu_to_raw(x))`` produces ``VAL == x`` exactly.
+                When ``True``, the additive offsets are excluded from the
+                inversion — EPICS will still apply them on the next process
+                cycle, so the final VAL will be
+                ``x + (AOFF * ESLO + EOFF)``.  Use this when Python sets a
+                nominal value and operators retain their calibration trim
+                on top of it.
+
+        Returns:
+            int: the RVAL to pass to :meth:`set`.
+
+        Raises:
+            ValueError: if ``convert=False``, if ESLO is zero, or if
+                ASLO is zero (chain not invertible in those cases).
+
+        Note:
+            The method reads ESLO, ASLO, EOFF, AOFF, ROFF from the live
+            record via :meth:`get_field`, so it reflects any values
+            operators have written at runtime.  May only be called after
+            ``iocInit``.
+        '''
+        assert hasattr(self, '_record'), \
+            'egu_to_raw may only be called after iocInit'
+
+        if not self._convert:
+            raise ValueError(
+                'egu_to_raw requires convert=True; '
+                'this record writes VAL directly and has no RVAL chain')
+
+        eslo = float(self.get_field('ESLO'))
+        aslo = float(self.get_field('ASLO'))
+
+        if eslo == 0.0:
+            raise ValueError('ESLO is zero — conversion chain is not invertible')
+        if aslo == 0.0:
+            raise ValueError('ASLO is zero — conversion chain is not invertible')
+
+        if ignore_operator_offset:
+            eoff, aoff, roff = 0.0, 0.0, 0
+        else:
+            eoff = float(self.get_field('EOFF'))
+            aoff = float(self.get_field('AOFF'))
+            roff = int(float(self.get_field('ROFF')))
+
+        # Forward: VAL = ((RVAL + ROFF) * ASLO + AOFF) * ESLO + EOFF
+        # Inverse: RVAL = ((egu_val - EOFF) / ESLO - AOFF) / ASLO - ROFF
+        raw = ((egu_val - eoff) / eslo - aoff) / aslo - roff
+        return int(round(raw))
+
     def _process(self, record):
-        # Because we're returning NO_CONVERT we need to do the .UDF updating
-        # ourself (otherwise the record support layer does this).
-        record.UDF = int(numpy.isnan(self._value[0]))
-        return super()._process(record)
+        if self._convert:
+            value, severity, alarm_val, timestamp = self._value
+            record.RVAL = int(value.value)
+            self.process_severity(record, severity, alarm_val)
+            if timestamp is not None:
+                record.TIME = timestamp
+            return EPICS_OK
+        else:
+            record.UDF = int(numpy.isnan(self._value[0]))
+            return super()._process(record)
 
 class ao(ProcessDeviceSupportOut):
     _record_type_ = 'ao'
@@ -399,6 +526,41 @@ class ao(ProcessDeviceSupportOut):
     _epics_rc_ = NO_CONVERT
     _ctype_ = c_double
     _dbf_type_ = fields.DBF_DOUBLE
+
+    def __init__(self, name, **kargs):
+        self._convert = kargs.pop('convert', False)
+        if self._convert:
+            self._epics_rc_ = EPICS_OK
+        super().__init__(name, **kargs)
+
+    @property
+    def convert(self):
+        return self._convert
+
+    @convert.setter
+    def convert(self, value):
+        self._convert = bool(value)
+        self._epics_rc_ = EPICS_OK if self._convert else NO_CONVERT
+
+    def get(self, raw=False):
+        '''Returns the current value.
+
+        When convert=False (the default), returns the engineering value
+        last written to VAL — identical to the base class behaviour.
+
+        When convert=True:
+          raw=False (default) — returns the current engineering value
+            in VAL, consistent with what a CA/PVA client reads.
+          raw=True — returns the integer RVAL field value, i.e. the raw
+            counts after C converts VAL→RVAL via LINR/ESLO/EOFF.
+            Returns None before iocInit.
+        '''
+        if self._convert and raw:
+            try:
+                return self._record.RVAL
+            except AttributeError:
+                return None
+        return super().get()
 
 def to_epics_str_array(value):
     """Convert the given array of Python strings to an array of EPICS

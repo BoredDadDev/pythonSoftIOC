@@ -154,6 +154,15 @@ def callback_refinements_ioc():
 
 
 @pytest.fixture
+def analog_conversion_ioc():
+    """Start a subprocess IOC for analog conversion tests."""
+    ioc = SubprocessIOC("sim_analog_conversion_ioc.py")
+    yield ioc
+    ioc.kill()
+    aioca_cleanup()
+
+
+@pytest.fixture
 def auto_reset_scan_ioc():
     """Start a subprocess IOC with auto_reset_scan enabled."""
     ioc = SubprocessIOC(
